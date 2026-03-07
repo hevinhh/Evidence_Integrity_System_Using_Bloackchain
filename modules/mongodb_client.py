@@ -187,7 +187,7 @@ def get_pending_transfers(username: str) -> list:
         if not doc:
             return []
         return [t for t in doc.get("pending_transfers", [])
-                if t.get("status") == "pending"]
+                if t.get("status") in ("pending", "hash_sent", "confirmed", "tampered")]
     except Exception as e:
         print(f"[MongoDB] get_pending_transfers failed: {e}")
         return []

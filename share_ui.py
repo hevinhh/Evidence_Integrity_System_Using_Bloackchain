@@ -497,11 +497,30 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
 
         lbl = "✔  Accept & Verify (chain + 2 levels)" if on_chain \
               else "✔  Accept & Verify (MongoDB only)"
-        ctk.CTkButton(
-            action_row, text=lbl, width=260, height=32,
-            font=("Arial", 11, "bold"), fg_color="#1a3a1a", hover_color="#2a5a2a",
-            command=lambda _t=t, _s=acc_status: _accept(card, _t, _s)
-        ).pack(anchor="w", pady=(6, 0))
+        status = t.get("status", "pending")
+        if status == "pending":
+            ctk.CTkButton(
+                action_row, text=lbl, width=260, height=32,
+                font=("Arial", 11, "bold"), fg_color="#1a3a1a", hover_color="#2a5a2a",
+                command=lambda _t=t, _s=acc_status: _accept(card, _t, _s)
+            ).pack(anchor="w", pady=(6, 0))
+        else:
+            status_colors = {
+                "hash_sent": C["cyan"],
+                "confirmed": C["green"],
+                "tampered":  C["red"],
+            }
+            status_texts = {
+                "hash_sent": "✅  Verified — awaiting sender confirmation",
+                "confirmed": "✅  Transfer fully confirmed",
+                "tampered":  "⚠️  Hash mismatch detected",
+            }
+            ctk.CTkLabel(
+                action_row,
+                text=status_texts.get(status, status.upper()),
+                font=("Arial", 11, "bold"),
+                text_color=status_colors.get(status, C["muted2"])
+            ).pack(anchor="w", pady=(6, 0))
 
     def _accept(card, t, status_lbl):
         transfer_id = t["transfer_id"]
@@ -677,12 +696,14 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
         try:    transfers = get_sent_transfers(username)
         except: transfers = []
 
-        # Auto-finalize hash_sent
+        # Auto-finalize hash_sent using file_results from blockchain verification
         for t in transfers:
             if t.get("status") == "hash_sent":
-                orig  = t.get("file_hash", "") or ""
-                recv  = t.get("confirmed_hash", "") or ""
-                final = "confirmed" if orig == recv else "tampered"
+                file_results = t.get("file_results") or {}
+                if not file_results:
+                    continue  # not ready yet
+                all_ok = all(s == "ok" for s in file_results.values())
+                final  = "confirmed" if all_ok else "tampered"
                 try:
                     finalize_transfer(t["receiver"], t["transfer_id"], final)
                     t["status"] = final
