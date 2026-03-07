@@ -6,6 +6,23 @@ from datetime import datetime
 from config import AUTH_FILE, DATA_DIR
 
 
+def _try_register_mongo(username: str):
+    """
+    Attempt to register/refresh username in MongoDB.
+    Called immediately on create_user and verify_login.
+    Errors are printed but never crash the app.
+    """
+    try:
+        from modules.mongodb_client import register_user_online
+        result = register_user_online(username)
+        if result:
+            print(f"[MongoDB] ✅ '{username}' synced to Atlas.")
+        else:
+            print(f"[MongoDB] ⚠  register_user_online returned False for '{username}'.")
+    except Exception as e:
+        print(f"[MongoDB] ⚠  Could not sync '{username}' to Atlas: {e}")
+
+
 def hash_with_salt(password, salt):
     return hashlib.sha256((password + salt).encode()).hexdigest()
 
@@ -23,8 +40,7 @@ def _load_accounts() -> dict:
     try:
         with open(AUTH_FILE, "r") as f:
             data = json.load(f)
-        # Migrate old single-account format: upgrade file on disk immediately
-        # so subsequent create_user calls append correctly instead of overwriting.
+        # Migrate old single-account format
         if "username" in data and "accounts" not in data:
             username = data["username"]
             migrated = {
@@ -36,7 +52,7 @@ def _load_accounts() -> dict:
                     "role":          "admin",
                 }
             }
-            _save_accounts(migrated)   # write new format to disk right away
+            _save_accounts(migrated)
             return migrated
         return data.get("accounts", {})
     except Exception:
@@ -59,8 +75,9 @@ def user_exists(username: str) -> bool:
 
 def create_user(username: str, password: str) -> str:
     """
-    Create a new account. Returns the plaintext recovery key (show once).
-    First account ever gets role='admin'; all subsequent get role='user'.
+    Create a new local account AND immediately sync to MongoDB.
+    Returns the plaintext recovery key (show once).
+    First account gets role='admin'; all subsequent get role='user'.
     Raises ValueError if username already taken.
     """
     accounts = _load_accounts()
@@ -81,15 +98,27 @@ def create_user(username: str, password: str) -> str:
         "role":          role,
     }
     _save_accounts(accounts)
+
+    # ── Immediately sync new user to MongoDB Atlas ───────────────────────────
+    _try_register_mongo(username)
+
     return recovery_key
 
 
 def verify_login(username: str, password: str) -> bool:
+    """
+    Verify credentials. On success, refresh the user in MongoDB
+    so accounts created before MongoDB was added get picked up automatically.
+    """
     accounts = _load_accounts()
     account  = accounts.get(username)
     if not account:
         return False
-    return hash_with_salt(password, account["salt"]) == account["password_hash"]
+    ok = hash_with_salt(password, account["salt"]) == account["password_hash"]
+    if ok:
+        # Refresh on every login — ensures even old accounts get synced
+        _try_register_mongo(username)
+    return ok
 
 
 def get_account_info(username: str) -> dict:
