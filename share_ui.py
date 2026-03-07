@@ -61,7 +61,9 @@ def center_popup(win, w, h):
 
 def get_inbox_count(username: str) -> int:
     try:
-        return len(get_pending_transfers(username))
+        transfers = get_pending_transfers(username)
+        # Count pending ones for badge (not already-accepted ones)
+        return sum(1 for t in transfers if t.get("status") == "pending")
     except Exception:
         return 0
 
@@ -101,19 +103,26 @@ def open_share_popup(dashboard, logged_in_user, case_id, vault_dir, C):
     ctk.CTkLabel(hdr, text=case_id, font=("Arial", 11),
                  text_color=C["muted"]).pack(side="right", padx=16)
 
-    # Chain status badge
-    chain_ok = chain_available()
-    chain_info = ctk.CTkFrame(popup, fg_color="#0d1626", corner_radius=0)
+    # Chain status badge — checked in background so UI opens instantly
+    chain_state = {"ok": True}   # optimistic default
+    chain_info  = ctk.CTkFrame(popup, fg_color="#0d1626", corner_radius=0)
     chain_info.pack(fill="x")
-    chain_icon = "🔗  Sepolia testnet connected — hashes will be written on-chain" \
-                 if chain_ok else \
-                 "⚠️  Blockchain unavailable — check WEB3_RPC_URL in config.py"
-    chain_color = C["green"] if chain_ok else C["orange"]
-    ctk.CTkLabel(chain_info, text=f"  {chain_icon}",
-                 font=("Arial", 9), text_color=chain_color).pack(anchor="w", padx=14, pady=6)
+    chain_lbl = ctk.CTkLabel(chain_info, text="  🔄  Checking Sepolia connection…",
+                 font=("Arial", 9), text_color=C["muted"])
+    chain_lbl.pack(anchor="w", padx=14, pady=6)
     ctk.CTkLabel(chain_info,
         text=f"  📁  {len(files)} file(s) · per-file SHA-256 + zip SHA-256 · Sepolia testnet",
         font=("Arial", 9), text_color=C["muted"]).pack(anchor="w", padx=14, pady=(0, 6))
+
+    def _check_chain():
+        ok = chain_available()
+        chain_state["ok"] = ok
+        icon  = "🔗  Sepolia testnet connected — hashes will be written on-chain" if ok \
+                else "⚠️  Blockchain unavailable — check WEB3_RPC_URL in config.py"
+        color = C["green"] if ok else C["orange"]
+        popup.after(0, lambda: chain_lbl.configure(text=f"  {icon}", text_color=color))
+
+    threading.Thread(target=_check_chain, daemon=True).start()
 
     body = ctk.CTkFrame(popup, fg_color="transparent")
     body.pack(fill="both", expand=True, padx=20, pady=12)
@@ -218,7 +227,7 @@ def open_share_popup(dashboard, logged_in_user, case_id, vault_dir, C):
         if not receiver:
             messagebox.showwarning("Select Receiver", "Please select a user to send to.")
             return
-        if not chain_ok:
+        if not chain_state["ok"]:
             if not messagebox.askyesno("Blockchain Unavailable",
                 "Sepolia testnet is not connected.\n\n"
                 "Hashes will NOT be written on-chain — "
@@ -253,7 +262,7 @@ def open_share_popup(dashboard, logged_in_user, case_id, vault_dir, C):
         tx_hash      = None
         block_number = 0
 
-        if chain_ok:
+        if chain_state["ok"]:
             _ui(lambda: status_lbl.configure(
                 text="Step 2/4 — Writing hashes to Sepolia testnet… (takes ~15–30s)"))
             _ui(lambda: progress.set(0.35))
@@ -395,6 +404,13 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
                   command=popup.destroy).pack(pady=(4, 12), side="bottom")
 
     def show_tab(tab):
+        # Cancel all refresh jobs when switching tabs
+        for job in [sent_refresh_job, received_refresh_job]:
+            if job["id"]:
+                try: popup.after_cancel(job["id"])
+                except: pass
+                job["id"] = None
+
         for w in content_area.winfo_children():
             try: w.destroy()
             except: pass
@@ -425,12 +441,57 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
     #  RECEIVED TAB
     # ═══════════════════════════════════════════════════════════════════════════
 
+    received_refresh_job  = {"id": None}
+    received_badge_widgets = {}   # transfer_id → status label widget
+
     def _build_received_tab():
+        if received_refresh_job["id"]:
+            try: popup.after_cancel(received_refresh_job["id"])
+            except: pass
+            received_refresh_job["id"] = None
+        received_badge_widgets.clear()
+
         scroll = ctk.CTkScrollableFrame(content_area, fg_color=C["bg"], corner_radius=0)
         scroll.pack(fill="both", expand=True, padx=14, pady=10)
         ctk.CTkLabel(scroll, text="⏳  Checking inbox…",
                      font=("Arial", 12), text_color=C["muted"]).pack(pady=20)
-        popup.after(10, lambda: _load_received(scroll))
+
+        def _initial():
+            _load_received(scroll)
+            _start_received_poll()
+        popup.after(10, _initial)
+
+    def _start_received_poll():
+        """Poll MongoDB in background — update status labels in-place, no rebuild."""
+        def _poll_bg():
+            try:
+                transfers = get_pending_transfers(username)
+            except:
+                transfers = []
+            status_map = {t["transfer_id"]: t.get("status", "pending") for t in transfers}
+            popup.after(0, lambda: _update_received_badges(status_map))
+            try:
+                if popup.winfo_exists():
+                    received_refresh_job["id"] = popup.after(4000, lambda: threading.Thread(target=_poll_bg, daemon=True).start())
+            except: pass
+
+        received_refresh_job["id"] = popup.after(4000, lambda: threading.Thread(target=_poll_bg, daemon=True).start())
+
+    def _update_received_badges(status_map):
+        STATUS_LABELS = {
+            "pending":   (C["orange"], "⏳  Pending — not yet accepted"),
+            "hash_sent": (C["cyan"],   "✅  Verified — awaiting sender confirmation"),
+            "confirmed": (C["green"],  "✅  Fully Verified — Blockchain confirmed"),
+            "tampered":  (C["red"],    "⚠️  TAMPERED — detected by blockchain"),
+        }
+        for tid, status in status_map.items():
+            if tid in received_badge_widgets:
+                lbl = received_badge_widgets[tid]
+                try:
+                    if lbl.winfo_exists():
+                        color, text = STATUS_LABELS.get(status, (C["muted2"], status.upper()))
+                        lbl.configure(text=text, text_color=color)
+                except: pass
 
     def _load_received(scroll):
         for w in scroll.winfo_children(): w.destroy()
@@ -443,7 +504,8 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
                          font=("Arial", 12), text_color=C["muted"]).pack()
             return
 
-        ctk.CTkLabel(scroll, text=f"{len(transfers)} pending transfer(s)",
+        pending_n = sum(1 for t in transfers if t.get("status") == "pending")
+        ctk.CTkLabel(scroll, text=f"{len(transfers)} transfer(s)  ({pending_n} pending)",
                      font=("Arial", 10), text_color=C["muted"]).pack(anchor="w", pady=(0, 8))
         for t in transfers:
             _make_received_card(scroll, t)
@@ -512,15 +574,18 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
             }
             status_texts = {
                 "hash_sent": "✅  Verified — awaiting sender confirmation",
-                "confirmed": "✅  Transfer fully confirmed",
-                "tampered":  "⚠️  Hash mismatch detected",
+                "confirmed": "✅  Fully Verified — Both levels passed · Blockchain confirmed",
+                "tampered":  "⚠️  TAMPERED — detected by blockchain",
             }
-            ctk.CTkLabel(
+            st_lbl = ctk.CTkLabel(
                 action_row,
                 text=status_texts.get(status, status.upper()),
                 font=("Arial", 11, "bold"),
                 text_color=status_colors.get(status, C["muted2"])
-            ).pack(anchor="w", pady=(6, 0))
+            )
+            st_lbl.pack(anchor="w", pady=(6, 0))
+            # Register for in-place updates
+            received_badge_widgets[t.get("transfer_id", "")] = st_lbl
 
     def _accept(card, t, status_lbl):
         transfer_id = t["transfer_id"]
@@ -561,8 +626,11 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
         threading.Thread(target=_do, daemon=True).start()
 
     def _show_result(zip_ok, file_results, message, new_case_id, sender, tx_hash):
-        on_chain = tx_hash and tx_hash != "NO_CHAIN"
-        all_ok   = zip_ok and all(s == "ok" for s in file_results.values())
+        on_chain  = tx_hash and tx_hash != "NO_CHAIN"
+        has_files     = bool(file_results)
+        real_results  = {k: v for k, v in file_results.items() if k != "__zip__"}
+        files_ok      = bool(real_results) and all(s == "ok" for s in real_results.values())
+        all_ok        = zip_ok and files_ok
 
         res = ctk.CTkToplevel(popup)
         res.title("Verification Result")
@@ -576,7 +644,7 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
         hdr_text  = "✅  Fully Verified — Chain + Files" if all_ok and on_chain else \
                     "✅  Verified — All Files OK" if all_ok else \
                     "❌  Failed — Zip Corrupted/Tampered" if not zip_ok else \
-                    "⚠️  Partial — Some Files Corrupted"
+                    "⚠️  Partial — Some Files Have Issues"
         hdr = ctk.CTkFrame(res, fg_color=C["panel"], corner_radius=0, height=56)
         hdr.pack(fill="x"); hdr.pack_propagate(False)
         ctk.CTkLabel(hdr, text=hdr_text, font=("Arial", 13, "bold"),
@@ -639,10 +707,11 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
                          font=("Arial", 11), text_color=C["orange"]).pack(
                          anchor="w", padx=12, pady=8)
         else:
-            ok_n  = sum(1 for s in file_results.values() if s == "ok")
-            bad_n = len(file_results) - ok_n
+            real_fr = {k: v for k, v in file_results.items() if k != "__zip__"}
+            ok_n  = sum(1 for s in real_fr.values() if s == "ok")
+            bad_n = len(real_fr) - ok_n
             ctk.CTkLabel(l2,
-                text=f"{ok_n}/{len(file_results)} files passed",
+                text=f"{ok_n}/{len(real_fr)} files passed",
                 font=("Arial", 11),
                 text_color=C["green"] if bad_n == 0 else C["orange"]).pack(
                 anchor="w", padx=12, pady=(8, 4))
@@ -654,6 +723,7 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
                 "unexpected": ("⚠️", C["cyan"]),
             }
             for fname, status in sorted(file_results.items()):
+                if fname == "__zip__": continue  # internal sentinel, skip display
                 icon, color = STATUS_ICON.get(status, ("❓", C["muted2"]))
                 row = ctk.CTkFrame(l2, fg_color="transparent")
                 row.pack(fill="x", padx=12, pady=2)
@@ -684,31 +754,93 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
     #  SENT TAB
     # ═══════════════════════════════════════════════════════════════════════════
 
+    sent_refresh_job = {"id": None}   # holds the after() job id so we can cancel
+
+    # Holds tkinter label widgets keyed by transfer_id so we can update in-place
+    sent_badge_widgets = {}
+
     def _build_sent_tab():
+        if sent_refresh_job["id"]:
+            try: popup.after_cancel(sent_refresh_job["id"])
+            except: pass
+            sent_refresh_job["id"] = None
+        sent_badge_widgets.clear()
+
         scroll = ctk.CTkScrollableFrame(content_area, fg_color=C["bg"], corner_radius=0)
         scroll.pack(fill="both", expand=True, padx=14, pady=10)
         ctk.CTkLabel(scroll, text="⏳  Loading…",
                      font=("Arial", 12), text_color=C["muted"]).pack(pady=20)
-        popup.after(10, lambda: _load_sent(scroll))
+
+        def _initial_load():
+            _load_sent(scroll)
+            _start_sent_poll()
+        popup.after(10, _initial_load)
+
+    def _finalize_if_needed(transfers):
+        """Run finalization in background thread — no UI work here."""
+        for t in transfers:
+            status = t.get("status")
+            if status in ("confirmed", "tampered"): continue
+            if status != "hash_sent": continue
+            file_results = t.get("file_results") or {}
+            if not file_results: continue
+            if "__zip__" in file_results:
+                final = "tampered"
+            else:
+                all_ok = all(s == "ok" for s in file_results.values())
+                final  = "confirmed" if all_ok else "tampered"
+            try:
+                finalize_transfer(t["receiver"], t["transfer_id"], final)
+                t["status"] = final
+            except Exception:
+                pass
+
+    def _start_sent_poll():
+        """Poll MongoDB every 4s in background — only update badges in-place, no rebuild."""
+        def _poll_bg():
+            try:
+                transfers = get_sent_transfers(username)
+            except:
+                transfers = []
+            # Finalize any hash_sent transfers
+            _finalize_if_needed(transfers)
+            # Build a map of current statuses
+            status_map = {t["transfer_id"]: t.get("status", "pending") for t in transfers}
+            # Update badges on UI thread
+            popup.after(0, lambda: _update_badges(status_map))
+            # Schedule next poll
+            try:
+                if popup.winfo_exists():
+                    sent_refresh_job["id"] = popup.after(4000, lambda: threading.Thread(target=_poll_bg, daemon=True).start())
+            except: pass
+
+        sent_refresh_job["id"] = popup.after(4000, lambda: threading.Thread(target=_poll_bg, daemon=True).start())
+
+    def _update_badges(status_map):
+        """Update only the status badge labels in-place — no flicker, no rebuild."""
+        STATUS_MAP_LABELS = {
+            "pending":   (C["orange"], "⏳  Waiting for receiver to accept"),
+            "hash_sent": (C["cyan"],   "🔄  Receiver verified — confirming…"),
+            "confirmed": (C["green"],  "✅  Fully Verified — Both levels passed · Blockchain confirmed"),
+            "tampered":  (C["red"],    "⚠️  TAMPERED — File altered in transit"),
+        }
+        for tid, status in status_map.items():
+            if tid in sent_badge_widgets:
+                lbl = sent_badge_widgets[tid]
+                try:
+                    if lbl.winfo_exists():
+                        color, text = STATUS_MAP_LABELS.get(status, (C["muted2"], status.upper()))
+                        lbl.configure(text=text, text_color=color)
+                except: pass
 
     def _load_sent(scroll):
         for w in scroll.winfo_children(): w.destroy()
+        sent_badge_widgets.clear()
         try:    transfers = get_sent_transfers(username)
         except: transfers = []
 
-        # Auto-finalize hash_sent using file_results from blockchain verification
-        for t in transfers:
-            if t.get("status") == "hash_sent":
-                file_results = t.get("file_results") or {}
-                if not file_results:
-                    continue  # not ready yet
-                all_ok = all(s == "ok" for s in file_results.values())
-                final  = "confirmed" if all_ok else "tampered"
-                try:
-                    finalize_transfer(t["receiver"], t["transfer_id"], final)
-                    t["status"] = final
-                except Exception:
-                    pass
+        # Finalize any pending hash_sent transfers immediately
+        _finalize_if_needed(transfers)
 
         if not transfers:
             ctk.CTkLabel(scroll, text="📭", font=("Arial", 48)).pack(pady=(30, 8))
@@ -722,7 +854,7 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
         STATUS_MAP = {
             "pending":   (C["orange"], "⏳  Waiting for receiver to accept"),
             "hash_sent": (C["cyan"],   "🔄  Receiver verified — confirming…"),
-            "confirmed": (C["green"],  "✅  Both levels confirmed — blockchain verified"),
+            "confirmed": (C["green"],  "✅  Fully Verified — Both levels passed · Blockchain confirmed"),
             "tampered":  (C["red"],    "⚠️  Hash mismatch — file altered in transit"),
         }
 
@@ -795,7 +927,23 @@ def open_inbox_popup(dashboard, logged_in_user, vault_dir, blockchain, C, on_ref
             bf = ctk.CTkFrame(card, fg_color=bb, corner_radius=6,
                               border_width=1, border_color=bd)
             bf.pack(fill="x", padx=12, pady=(2, 10))
-            ctk.CTkLabel(bf, text=st_text, font=("Arial", 11, "bold"),
-                         text_color=st_color).pack(padx=12, pady=8)
+            badge_lbl = ctk.CTkLabel(bf, text=st_text, font=("Arial", 11, "bold"),
+                         text_color=st_color)
+            badge_lbl.pack(padx=12, pady=8)
+            # Register so _update_badges can update it in-place without rebuild
+            sent_badge_widgets[t.get("transfer_id", "")] = badge_lbl
+
+    def _start_sent_refresh(scroll):
+        """Start polling only if there are hash_sent transfers still waiting."""
+        _schedule_sent_refresh(scroll)
+
+    # Cancel sent refresh when popup closes
+    def _on_popup_close():
+        for job in [sent_refresh_job, received_refresh_job]:
+            if job["id"]:
+                try: popup.after_cancel(job["id"])
+                except: pass
+        popup.destroy()
+    popup.protocol("WM_DELETE_WINDOW", _on_popup_close)
 
     show_tab("received")

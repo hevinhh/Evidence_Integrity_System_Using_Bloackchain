@@ -339,8 +339,10 @@ def download_and_verify(
         print(f"[transfer] L1 computed zip hash: {computed_zip_hash}")
 
         if computed_zip_hash != expected_zip_hash:
+            # Return a non-empty file_results so sender can finalize as tampered
+            tamper_results = {"__zip__": "corrupted"}
             return (
-                False, {}, computed_zip_hash,
+                False, tamper_results, computed_zip_hash,
                 "❌  Level 1 FAILED — zip hash does not match blockchain record.\n"
                 "The zip was corrupted or tampered in transit.\n"
                 f"Chain record:  {expected_zip_hash}\n"
